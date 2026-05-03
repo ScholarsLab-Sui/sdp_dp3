@@ -3,7 +3,8 @@ Usage:
 Training:
 python train.py --config-name=train_diffusion_lowdim_workspace
 """
-
+import os
+os.environ['WANDB_API_KEY'] = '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'
 import sys
 # use line-buffering for both stdout and stderr
 sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)
