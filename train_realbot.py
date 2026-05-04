@@ -15,6 +15,8 @@ import os
 import pathlib
 import time
 
+os.environ['WANDB_API_KEY'] = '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'
+
 import hydra
 import numpy as np
 import torch

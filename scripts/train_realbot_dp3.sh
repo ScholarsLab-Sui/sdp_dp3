@@ -2,12 +2,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-mkdir -p logs
 
-TASK_NAME=${TASK_NAME:-realbot}
-DATASET_PATH=${DATASET_PATH:-data/realbot/datasets/${TASK_NAME}/${TASK_NAME}_pc_abs.hdf5}
+TASK_NAME=${TASK_NAME:-two_cup}
+DATASET_PATH=${DATASET_PATH:-/hard_data/user_dataset/huangliqi_dataset/sdp/two_cup/data.hdf5}
 CONFIG_NAME=${CONFIG_NAME:-dp3}
-N_DEMO=${N_DEMO:-100}
+N_DEMO=${N_DEMO:-50}
 SEED=${SEED:-7}
 GPU=${GPU:-0}
 WANDB_PROJECT=${WANDB_PROJECT:-DP3_RealBot}
