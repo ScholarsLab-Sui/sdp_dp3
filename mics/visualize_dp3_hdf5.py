@@ -439,7 +439,7 @@ def downsample_points(
     return point_cloud[indices]
 
 
-def split_point_cloud(point_cloud: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+def split_point_cloud(point_cloud: np.ndarray, color_channels: str = "rgb") -> Tuple[np.ndarray, Optional[np.ndarray]]:
     if point_cloud is None or point_cloud.size == 0:
         return np.empty((0, 3), dtype=np.float32), None
     points = np.asarray(point_cloud[:, :3], dtype=np.float32)
@@ -448,6 +448,8 @@ def split_point_cloud(point_cloud: np.ndarray) -> Tuple[np.ndarray, Optional[np.
         colors = np.asarray(point_cloud[:, 3:6], dtype=np.float32)
         if safe_max(colors) is not None and safe_max(colors) > 1.5:
             colors = colors / 255.0
+        if color_channels == "bgr":
+            colors = colors[..., ::-1]
         colors = np.clip(colors, 0.0, 1.0)
     return points, colors
 
@@ -502,11 +504,12 @@ def pointcloud_figure(
     point_size: float,
     opacity: float,
     color_mode: str,
+    point_color_channels: str,
     view_mode: str,
     show_trajectory: bool,
 ) -> go.Figure:
     point_cloud = downsample_points(point_cloud, max_points, random_sample, seed=frame_idx)
-    points, colors = split_point_cloud(point_cloud)
+    points, colors = split_point_cloud(point_cloud, point_color_channels)
     marker_color, colorscale = point_colors(points, colors, color_mode)
 
     fig = go.Figure()
@@ -810,8 +813,8 @@ def frame_metrics(point_cloud: Optional[np.ndarray], image: Optional[np.ndarray]
     return metrics
 
 
-def pointcloud_to_ply(point_cloud: np.ndarray) -> bytes:
-    points, colors = split_point_cloud(point_cloud)
+def pointcloud_to_ply(point_cloud: np.ndarray, color_channels: str = "rgb") -> bytes:
+    points, colors = split_point_cloud(point_cloud, color_channels)
     has_color = colors is not None
     header = [
         "ply",
@@ -923,11 +926,13 @@ def render_frame(
     point_size: float,
     opacity: float,
     color_mode: str,
+    point_color_channels: str,
     view_mode: str,
     show_trajectory: bool,
+    image_channels: str,
 ) -> None:
     point_cloud = frame.get("point_cloud")
-    image = frame.get("image")
+    image = image_for_display(frame.get("image"), image_channels)
     metrics = frame_metrics(point_cloud, image)
     if metrics:
         cols = st.columns(min(6, max(1, len(metrics))))
@@ -948,13 +953,14 @@ def render_frame(
                 point_size=point_size,
                 opacity=opacity,
                 color_mode=color_mode,
+                point_color_channels=point_color_channels,
                 view_mode=view_mode,
                 show_trajectory=show_trajectory,
             )
             st.plotly_chart(fig, use_container_width=True)
             st.download_button(
                 "Download frame PLY",
-                data=pointcloud_to_ply(point_cloud),
+                data=pointcloud_to_ply(point_cloud, point_color_channels),
                 file_name=f"{demo_name}_frame_{frame_idx:05d}.ply",
                 mime="application/octet-stream",
             )
@@ -972,7 +978,7 @@ def render_frame(
         st.subheader("Nearby Images")
         cols = st.columns(len(strip))
         for col, (idx, img) in zip(cols, strip):
-            col.image(img, caption=str(idx), clamp=True)
+            col.image(image_for_display(img, image_channels), caption=str(idx), clamp=True)
 
 
 def render_statistics(
@@ -1060,6 +1066,25 @@ def image_figure(image: np.ndarray) -> go.Figure:
     return fig
 
 
+def image_for_display(image: Optional[np.ndarray], stored_channels: str) -> Optional[np.ndarray]:
+    if image is None:
+        return None
+    if image.ndim == 3 and image.shape[-1] >= 3 and stored_channels == "bgr":
+        converted = image.copy()
+        converted[..., :3] = converted[..., :3][..., ::-1]
+        return converted
+    return image
+
+
+def detected_image_channels(overview: Dict[str, Any], fallback: str = "rgb") -> str:
+    for row in overview.get("attrs", []):
+        if row.get("owner") == "/" and row.get("key") == "eye_image_stored_color_order":
+            value = str(row.get("value", "")).lower()
+            if value in ("rgb", "bgr"):
+                return value
+    return fallback
+
+
 def resolve_demo_for_export(overview: Dict[str, Any], requested: Optional[str]) -> str:
     demos = [row["demo"] for row in overview.get("demos", [])]
     if not demos:
@@ -1085,6 +1110,8 @@ def write_static_report(
     frame_idx: int,
     max_points: int,
     max_stat_frames: int,
+    image_channels: str,
+    point_color_channels: str,
 ) -> Path:
     hdf5_path = hdf5_path.resolve()
     output_path = output_path.expanduser()
@@ -1094,6 +1121,8 @@ def write_static_report(
 
     mtime_ns = hdf5_path.stat().st_mtime_ns
     overview = file_overview(str(hdf5_path), mtime_ns)
+    if image_channels == "auto":
+        image_channels = detected_image_channels(overview)
     demo_name = resolve_demo_for_export(overview, demo_request)
     demo_meta = next(row for row in overview["demos"] if row["demo"] == demo_name)
     frame_idx = max(0, min(int(frame_idx), int(demo_meta["samples"]) - 1))
@@ -1179,6 +1208,7 @@ table.dataframe th { background: #f1f5f9; color: #334155; position: sticky; top:
                     point_size=2.0,
                     opacity=0.95,
                     color_mode="rgb",
+                    point_color_channels=point_color_channels,
                     view_mode="base-forward",
                     show_trajectory=True,
                 ),
@@ -1194,7 +1224,7 @@ table.dataframe th { background: #f1f5f9; color: #334155; position: sticky; top:
 
     image = frame.get("image")
     if isinstance(image, np.ndarray):
-        sections.append(add_figure("Selected Frame Eye Image", image_figure(image)))
+        sections.append(add_figure("Selected Frame Eye Image", image_figure(image_for_display(image, image_channels))))
 
     value_table = selected_frame_table(lowdim, frame_idx)
     sections.extend(
@@ -1308,6 +1338,15 @@ def main() -> None:
             "index": "Point index",
         }[value],
     )
+    point_color_channels = st.sidebar.selectbox(
+        "Point cloud stored colors",
+        options=["rgb", "bgr"],
+        index=0,
+        format_func=lambda value: {
+            "rgb": "RGB / as stored",
+            "bgr": "BGR / swap R-B for display",
+        }[value],
+    )
     view_mode = st.sidebar.selectbox(
         "Initial view",
         options=["base-forward", "camera-optical", "top", "free"],
@@ -1319,6 +1358,18 @@ def main() -> None:
         }[value],
     )
     show_trajectory = st.sidebar.checkbox("Show EEF trajectory", value=True)
+
+    st.sidebar.divider()
+    detected_eye_channels = detected_image_channels(overview)
+    image_channels = st.sidebar.selectbox(
+        "Eye image stored channels",
+        options=["rgb", "bgr"],
+        index=0 if detected_eye_channels == "rgb" else 1,
+        format_func=lambda value: {
+            "rgb": "RGB / as stored",
+            "bgr": "BGR / swap R-B for display",
+        }[value],
+    )
 
     st.sidebar.divider()
     max_stat_frames = st.sidebar.slider("Stats sample frames", 1, 300, 50)
@@ -1351,8 +1402,10 @@ def main() -> None:
             point_size=point_size,
             opacity=opacity,
             color_mode=color_mode,
+            point_color_channels=point_color_channels,
             view_mode=view_mode,
             show_trajectory=show_trajectory,
+            image_channels=image_channels,
         )
     with tabs[3]:
         render_statistics(path, mtime_ns, demo_name, lowdim, max_stat_frames)
@@ -1376,6 +1429,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--frame", type=int, default=0, help="Frame index for static HTML export.")
     parser.add_argument("--max-points", type=int, default=50_000, help="Max rendered point-cloud points for static HTML export.")
     parser.add_argument("--stat-frames", type=int, default=50, help="Sampled frames for statistics in static HTML export.")
+    parser.add_argument(
+        "--image-channels",
+        choices=("auto", "rgb", "bgr"),
+        default="auto",
+        help="Stored channel order for eye images in static HTML export.",
+    )
+    parser.add_argument(
+        "--point-cloud-channels",
+        choices=("rgb", "bgr"),
+        default="rgb",
+        help="Stored color channel order for point_cloud RGB columns in static HTML export.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1396,6 +1461,8 @@ def launch_streamlit() -> None:
             frame_idx=args.frame,
             max_points=args.max_points,
             max_stat_frames=args.stat_frames,
+            image_channels=args.image_channels,
+            point_color_channels=args.point_cloud_channels,
         )
         print(f"Wrote HTML report: {report_path}")
         if st is None:

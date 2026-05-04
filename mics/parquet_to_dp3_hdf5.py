@@ -411,14 +411,17 @@ def gripper_commands(
     return commands
 
 
-def resize_rgb(image: Optional[np.ndarray], size: int) -> np.ndarray:
+def resize_rgb(image: Optional[np.ndarray], size: int, input_color_order: str) -> np.ndarray:
     if image is None:
         return np.zeros((size, size, 3), dtype=np.uint8)
     if image.ndim == 2:
         image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
     elif image.shape[-1] == 4:
         image = image[..., :3]
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    if input_color_order == "bgr":
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    elif input_color_order != "rgb":
+        raise ValueError(f"Unsupported image color order: {input_color_order}")
     if image.shape[0] != size or image.shape[1] != size:
         image = cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA)
     return image.astype(np.uint8)
@@ -582,7 +585,7 @@ def build_episode(
         eef_quat.append(curr["pose"][3:7].astype(np.float32))
         gripper.append(gripper_qpos(curr["width"], args.gripper_qpos_mode))
         point_clouds.append(point_cloud)
-        eye_images.append(resize_rgb(image, args.image_size))
+        eye_images.append(resize_rgb(image, args.image_size, args.eye_image_color_order))
 
     return {
         "actions": np.stack(actions, axis=0).astype(np.float32),
@@ -622,6 +625,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--pointcloud-camera", default="left_camera")
     parser.add_argument("--eye-camera", default="wrist_camera")
     parser.add_argument("--eye-image-key", default=None)
+    parser.add_argument(
+        "--eye-image-color-order",
+        choices=("bgr", "rgb"),
+        default="bgr",
+        help=(
+            "Channel order returned by decoding the eye image before saving it as RGB. "
+            "OpenCV image decoding returns BGR, so this normally keeps HDF5 eye images in RGB."
+        ),
+    )
     parser.add_argument("--robot-prefix", default="fr3")
     parser.add_argument("--intrinsics-json", type=Path, default=DEFAULT_INTRINSICS)
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS)
@@ -686,6 +698,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         h5.attrs["num_points"] = int(args.num_points)
         h5.attrs["pointcloud_camera"] = args.pointcloud_camera
         h5.attrs["z_min"] = float(args.z_min)
+        h5.attrs["eye_image_input_color_order"] = args.eye_image_color_order
+        h5.attrs["eye_image_stored_color_order"] = "rgb"
 
         for parquet_path in parquet_files:
             try:
