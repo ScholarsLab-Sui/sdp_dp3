@@ -628,10 +628,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--eye-image-color-order",
         choices=("bgr", "rgb"),
-        default="bgr",
+        default="rgb",
         help=(
             "Channel order returned by decoding the eye image before saving it as RGB. "
-            "OpenCV image decoding returns BGR, so this normally keeps HDF5 eye images in RGB."
+            "The current realbot parquet eye images are RGB, so the default stores them unchanged as RGB."
         ),
     )
     parser.add_argument("--robot-prefix", default="fr3")

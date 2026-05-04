@@ -849,6 +849,43 @@ def pointcloud_to_ply(point_cloud: np.ndarray, color_channels: str = "rgb") -> b
     return buffer.getvalue().encode("ascii")
 
 
+def display_cell(value: Any) -> str:
+    value = h5_value_to_python(value)
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(display_cell(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return str({key: display_cell(item) for key, item in value.items()})
+    return str(value)
+
+
+def arrow_safe_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    fixed = df.copy()
+    for column in fixed.columns:
+        if fixed[column].dtype == object:
+            fixed[column] = fixed[column].map(display_cell)
+    return fixed
+
+
+def show_dataframe(df: pd.DataFrame, hide_index: bool = True) -> None:
+    safe_df = arrow_safe_dataframe(df)
+    try:
+        st.dataframe(safe_df, width="stretch", hide_index=hide_index)
+    except TypeError:
+        st.dataframe(safe_df, use_container_width=True, hide_index=hide_index)
+
+
+def show_plotly(fig: go.Figure, target: Any = None) -> None:
+    target = st if target is None else target
+    try:
+        target.plotly_chart(fig, width="stretch")
+    except TypeError:
+        target.plotly_chart(fig, use_container_width=True)
+
+
 def render_overview(path: Path, overview: Dict[str, Any]) -> None:
     demos = overview["demos"]
     total_samples = sum(int(row["samples"]) for row in demos)
@@ -868,7 +905,7 @@ def render_overview(path: Path, overview: Dict[str, Any]) -> None:
 
     if demos:
         demo_df = pd.DataFrame(demos)
-        st.dataframe(demo_df, use_container_width=True, hide_index=True)
+        show_dataframe(demo_df)
         fig = go.Figure()
         fig.add_trace(go.Bar(x=demo_df["demo"], y=demo_df["samples"], name="samples"))
         fig.update_layout(
@@ -877,12 +914,12 @@ def render_overview(path: Path, overview: Dict[str, Any]) -> None:
             xaxis_title="demo",
             yaxis_title="samples",
         )
-        st.plotly_chart(fig, use_container_width=True)
+        show_plotly(fig)
 
     attrs = overview.get("attrs", [])
     if attrs:
         st.subheader("Attributes")
-        st.dataframe(pd.DataFrame(attrs), use_container_width=True, hide_index=True)
+        show_dataframe(pd.DataFrame(attrs))
 
 
 def render_episode(lowdim: Dict[str, Any], frame_idx: int) -> None:
@@ -890,7 +927,7 @@ def render_episode(lowdim: Dict[str, Any], frame_idx: int) -> None:
     attrs = lowdim.get("attrs", [])
     if attrs:
         st.subheader("Demo Attributes")
-        st.dataframe(pd.DataFrame(attrs), use_container_width=True, hide_index=True)
+        show_dataframe(pd.DataFrame(attrs))
 
     st.subheader("Low-Dim Trajectories")
     actions = arrays.get("actions")
@@ -900,18 +937,18 @@ def render_episode(lowdim: Dict[str, Any], frame_idx: int) -> None:
 
     left, right = st.columns(2)
     if isinstance(eef_pos, np.ndarray):
-        left.plotly_chart(series_figure("EEF position", eef_pos, EEF_POS_NAMES, frame_idx, "m"), use_container_width=True)
+        show_plotly(series_figure("EEF position", eef_pos, EEF_POS_NAMES, frame_idx, "m"), left)
     if isinstance(eef_quat, np.ndarray):
-        right.plotly_chart(series_figure("EEF quaternion", eef_quat, EEF_QUAT_NAMES, frame_idx, "quat"), use_container_width=True)
+        show_plotly(series_figure("EEF quaternion", eef_quat, EEF_QUAT_NAMES, frame_idx, "quat"), right)
     left, right = st.columns(2)
     if isinstance(actions, np.ndarray):
-        left.plotly_chart(series_figure("Action position", actions[:, :3], EEF_POS_NAMES, frame_idx, "stored xyz"), use_container_width=True)
+        show_plotly(series_figure("Action position", actions[:, :3], EEF_POS_NAMES, frame_idx, "stored xyz"), left)
         if actions.shape[1] >= 7:
-            right.plotly_chart(series_figure("Action rotvec + gripper", actions[:, 3:7], ("rx", "ry", "rz", "gripper"), frame_idx, "stored action"), use_container_width=True)
+            show_plotly(series_figure("Action rotvec + gripper", actions[:, 3:7], ("rx", "ry", "rz", "gripper"), frame_idx, "stored action"), right)
         else:
-            right.plotly_chart(series_figure("Actions", actions, ACTION_NAMES, frame_idx, "stored action"), use_container_width=True)
+            show_plotly(series_figure("Actions", actions, ACTION_NAMES, frame_idx, "stored action"), right)
     if isinstance(gripper, np.ndarray):
-        st.plotly_chart(series_figure("Gripper qpos", gripper, GRIPPER_NAMES, frame_idx, "width"), use_container_width=True)
+        show_plotly(series_figure("Gripper qpos", gripper, GRIPPER_NAMES, frame_idx, "width"))
 
 
 def render_frame(
@@ -957,7 +994,7 @@ def render_frame(
                 view_mode=view_mode,
                 show_trajectory=show_trajectory,
             )
-            st.plotly_chart(fig, use_container_width=True)
+            show_plotly(fig)
             st.download_button(
                 "Download frame PLY",
                 data=pointcloud_to_ply(point_cloud, point_color_channels),
@@ -968,7 +1005,7 @@ def render_frame(
         st.subheader("Frame Values")
         table = selected_frame_table(lowdim, frame_idx)
         if len(table):
-            st.dataframe(table, use_container_width=True, hide_index=True)
+            show_dataframe(table)
         if image is not None:
             st.subheader("Eye Image")
             st.image(image, clamp=True)
@@ -991,12 +1028,12 @@ def render_statistics(
     sampled = sampled_obs_arrays(str(path), mtime_ns, demo_name, max_stat_frames)
     checks = demo_quality_checks(demo_name, lowdim, sampled)
     st.subheader("Quality Checks")
-    st.dataframe(pd.DataFrame(checks), use_container_width=True, hide_index=True)
+    show_dataframe(pd.DataFrame(checks))
 
     st.subheader("Selected Demo Statistics")
     stats_df = stats_for_selected_demo(lowdim, sampled)
     if len(stats_df):
-        st.dataframe(stats_df, use_container_width=True, hide_index=True)
+        show_dataframe(stats_df)
 
     point_cloud = sampled.get("point_cloud")
     if isinstance(point_cloud, np.ndarray) and point_cloud.size > 0:
@@ -1012,31 +1049,31 @@ def render_statistics(
                 xaxis_title=name,
                 yaxis_title="count",
             )
-            cols[i].plotly_chart(fig, use_container_width=True)
+            show_plotly(fig, cols[i])
 
     include_global_pcd = st.checkbox("Include point_cloud in global sampled stats", value=False)
     if st.checkbox("Compute global sampled stats", value=False):
         rows = global_sampled_stats(str(path), mtime_ns, max_stat_frames, include_global_pcd)
         if rows:
             st.subheader("Global Sampled Statistics")
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            show_dataframe(pd.DataFrame(rows))
 
 
 def render_hdf5_tree(overview: Dict[str, Any]) -> None:
     st.subheader("HDF5 Tree")
     tree = overview.get("tree", [])
     if tree:
-        st.dataframe(pd.DataFrame(tree), use_container_width=True, hide_index=True)
+        show_dataframe(pd.DataFrame(tree))
     attrs = overview.get("attrs", [])
     if attrs:
         st.subheader("All Attributes")
-        st.dataframe(pd.DataFrame(attrs), use_container_width=True, hide_index=True)
+        show_dataframe(pd.DataFrame(attrs))
 
 
 def dataframe_to_html(df: pd.DataFrame) -> str:
     if df is None or len(df) == 0:
         return '<p class="empty">empty</p>'
-    return df.to_html(index=False, escape=True, classes="dataframe")
+    return arrow_safe_dataframe(df).to_html(index=False, escape=True, classes="dataframe")
 
 
 def metric_cards(metrics: Sequence[Tuple[str, Any]]) -> str:
