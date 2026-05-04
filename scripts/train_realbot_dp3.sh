@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd ..
 
-TASK_NAME=${TASK_NAME:-two_cup}
+TASK_NAME=${TASK_NAME:-realbot_two_cup}
 DATASET_PATH=${DATASET_PATH:-/hard_data/user_dataset/huangliqi_dataset/sdp/two_cup/data.hdf5}
 CONFIG_NAME=${CONFIG_NAME:-dp3}
 N_DEMO=${N_DEMO:-50}
 SEED=${SEED:-7}
-GPU=${GPU:-0}
+GPU=${GPU:-2}
 WANDB_PROJECT=${WANDB_PROJECT:-DP3_RealBot}
 WANDB_MODE=${WANDB_MODE:-online}
 SAVE_CKPT=${SAVE_CKPT:-True}

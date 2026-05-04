@@ -1,0 +1,492 @@
+import argparse
+import logging
+import sys
+import threading
+import time
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import cv2
+import numpy as np
+
+warnings.filterwarnings("ignore", message="Pandas requires version .*")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parents[1]
+MICS_DIR = PROJECT_ROOT / "mics"
+sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.append(str(PROJECT_ROOT))
+sys.path.append(str(MICS_DIR))
+
+try:
+    import typing_extensions as _typing_extensions
+
+    if not hasattr(_typing_extensions, "override"):
+        _typing_extensions.override = lambda func: func
+except Exception:
+    pass
+
+from websocket import websocket_client_policy  # noqa: E402
+
+from parquet_to_dp3_hdf5 import (  # noqa: E402
+    DEFAULT_DEPTH_SCALE,
+    apply_transform,
+    load_intrinsics,
+    load_transform,
+    prepare_rgbd,
+    rgbd_to_cloud,
+)
+
+
+DEFAULT_INTRINSICS = MICS_DIR / "realsense_intrinsic.json"
+DEFAULT_EXTRINSICS = MICS_DIR / "2026_0503_正前方.txt"
+
+
+@dataclass
+class FR3Config:
+    robot_id: str = "fr3"
+    robot_ip: str = "172.16.0.2"
+    load_gripper: bool = True
+    relative_dynamics_factor: float = 0.05
+    buffer_size: int = 10
+    home: bool = True
+    initial_end_pose: tuple[float, float, float, float, float, float, float] = (
+        0.4707543519985666,
+        -0.02776023399946076,
+        0.29950666236991815,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+
+    scene_camera_id: Optional[str] = "233522073398"
+    wrist_camera_id: Optional[str] = "112322074840"
+    fps: int = 15
+    width: int = 640
+    height: int = 480
+    camera_buffer: int = 5
+    img_update_rate: int = 15
+
+    action_mode: str = "POSITION_ABSOLUTE"
+    asynchronous: bool = False
+
+
+@dataclass
+class TaskConfig:
+    server_host: str = "10.184.17.133"
+    server_port: int = 5001
+    task_description: str = "two_cup"
+    run_seconds: float = 600.0
+    control_hz: int = 5
+    execute_actions: bool = True
+    action_horizon: int = 2
+    merge_count: int = 1
+
+
+@dataclass
+class PointCloudConfig:
+    camera_name: str = "left_camera"
+    intrinsics_json: Path = DEFAULT_INTRINSICS
+    extrinsics: Path = DEFAULT_EXTRINSICS
+    invert_extrinsics: bool = False
+    depth_scale: Optional[float] = None
+    min_depth: float = 0.05
+    max_depth: float = 2.0
+    z_min: float = 0.06
+    stride: int = 2
+    color_mode: str = "recorder-crop"
+    recorder_crop_size: int = 480
+    color_order: str = "rgb"
+    num_points: int = 1024
+    seed: int = 7
+
+
+def frame_field(frame: Any, *names: str) -> Any:
+    for name in names:
+        if hasattr(frame, name):
+            value = getattr(frame, name)
+            if value is not None:
+                return value
+        if isinstance(frame, dict) and name in frame and frame[name] is not None:
+            return frame[name]
+    return None
+
+
+def image_to_rgb(image: np.ndarray, color_order: str) -> np.ndarray:
+    image = np.asarray(image)
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    if image.shape[-1] == 4:
+        image = image[..., :3]
+    if color_order == "bgr":
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    if color_order != "rgb":
+        raise ValueError(f"Unsupported color order: {color_order}")
+    return image.astype(np.uint8)
+
+
+def parse_eef_state(state: Any) -> tuple[np.ndarray, np.ndarray]:
+    pose = np.asarray(getattr(state, "end_effector_position"), dtype=np.float32).reshape(-1)
+    if pose.size < 7:
+        raise ValueError(f"end_effector_position must have 7 values, got {pose.shape}")
+    pos = pose[:3].astype(np.float32)
+    qw, qx, qy, qz = pose[3:7]
+    quat_xyzw = np.asarray([qx, qy, qz, qw], dtype=np.float32)
+    norm = np.linalg.norm(quat_xyzw)
+    if norm < 1e-8:
+        raise ValueError("EEF quaternion norm is zero.")
+    return pos, quat_xyzw / norm
+
+
+def gripper_qpos_from_width(width: Any) -> np.ndarray:
+    width = float(np.asarray(width, dtype=np.float32).reshape(-1)[0])
+    return np.asarray([0.5 * width, 0.5 * width], dtype=np.float32)
+
+
+class PointCloudBuilder:
+    def __init__(self, cfg: PointCloudConfig) -> None:
+        self.cfg = cfg
+        self.intrinsics = load_intrinsics(cfg.intrinsics_json.expanduser(), cfg.camera_name, cfg.depth_scale)
+        self.transform = load_transform(cfg.extrinsics.expanduser(), cfg.invert_extrinsics)
+        self.rng = np.random.default_rng(cfg.seed)
+
+    def build(self, depth: np.ndarray, color: np.ndarray) -> np.ndarray:
+        color = image_to_rgb(color, self.cfg.color_order)
+        depth, color, offset_x, offset_y = prepare_rgbd(
+            depth=np.asarray(depth),
+            color=color,
+            color_mode=self.cfg.color_mode,
+            crop_size=self.cfg.recorder_crop_size,
+        )
+        fx, fy, cx, cy, depth_scale = self.intrinsics
+        points, colors = rgbd_to_cloud(
+            depth=depth,
+            color=color,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            depth_scale=depth_scale if depth_scale is not None else DEFAULT_DEPTH_SCALE,
+            min_depth=self.cfg.min_depth,
+            max_depth=self.cfg.max_depth,
+            stride=max(1, int(self.cfg.stride)),
+            pixel_offset_x=offset_x,
+            pixel_offset_y=offset_y,
+        )
+        points = apply_transform(points, self.transform)
+        if self.cfg.z_min is not None:
+            mask = points[:, 2] >= self.cfg.z_min
+            points = points[mask]
+            colors = colors[mask]
+        if len(points) == 0:
+            raise ValueError("Point cloud is empty after filtering.")
+        replace = len(points) < self.cfg.num_points
+        indices = self.rng.choice(len(points), size=self.cfg.num_points, replace=replace)
+        xyz = points[indices].astype(np.float32)
+        rgb = colors[indices].astype(np.float32) / 255.0
+        return np.concatenate([xyz, rgb], axis=-1).astype(np.float32)
+
+
+class DP3PolicyClient:
+    def __init__(self, cfg: TaskConfig) -> None:
+        self.cfg = cfg
+        self.policy_client = websocket_client_policy.WebsocketClientPolicy(cfg.server_host, cfg.server_port)
+
+    def inference(self, observation: Dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        observation = dict(observation)
+        observation["task_description"] = self.cfg.task_description
+        result = self.policy_client.infer(observation)
+        return np.asarray(result["actions"], dtype=np.float32), np.asarray(result["predicted_trajs"], dtype=np.float32)
+
+
+class DP3RealBotClient:
+    def __init__(self, robot_cfg: FR3Config, task_cfg: TaskConfig, pc_cfg: PointCloudConfig) -> None:
+        self.robot_cfg = robot_cfg
+        self.task_cfg = task_cfg
+        self.pc_cfg = pc_cfg
+        self.pc_builder = PointCloudBuilder(pc_cfg)
+        self.policy_client = DP3PolicyClient(task_cfg)
+        self.scene_camera = None
+        self.wrist_camera = None
+        self.robot = None
+        self.scene_color = None
+        self.scene_depth = None
+        self.wrist_color = None
+        self._sensor_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._threads = []
+        self._load_action_mapping()
+        self.setup_hardware()
+
+    def _load_action_mapping(self) -> None:
+        try:
+            from algo.utils.action_mapping import (  # type: ignore
+                absolute_joint_action_mapping,
+                absolute_position_action_mapping,
+                delta_absolute_position_action_mapping,
+                delta_joint_action_mapping,
+            )
+        except Exception as exc:
+            raise ImportError("Could not import algo.utils.action_mapping in the robot environment.") from exc
+
+        self.action_mapping = {
+            "POSITION_DELTA": delta_absolute_position_action_mapping.__get__(self),
+            "JOINT_DELTA": delta_joint_action_mapping.__get__(self),
+            "POSITION_ABSOLUTE": absolute_position_action_mapping.__get__(self),
+            "JOINT_ABSOLUTE": absolute_joint_action_mapping.__get__(self),
+        }
+
+    def setup_hardware(self) -> None:
+        from roby.hardware.cameras.realsense.camera_realsense import RealSenseCamera, RealSenseCameraConfig
+        from roby.hardware.robots.fr3.robot_fr3 import FR3Robot, FR3RobotConfig
+
+        robot_conf = FR3RobotConfig(
+            id=self.robot_cfg.robot_id,
+            robot_ip=self.robot_cfg.robot_ip,
+            load_gripper=self.robot_cfg.load_gripper,
+            relative_dynamics_factor=self.robot_cfg.relative_dynamics_factor,
+            buffer_size=self.robot_cfg.buffer_size,
+            initial_joint=None,
+            initial_end_pose=list(self.robot_cfg.initial_end_pose),
+        )
+        self.robot = FR3Robot(robot_conf)
+        self.robot.connect()
+        self.robot.read_state()
+        self.robot._start_read_thread()
+        if self.robot_cfg.home:
+            self.robot.home()
+            self.robot.gripper.open(0.1)
+
+        def create_camera(serial: Optional[str]):
+            if serial is None:
+                return None
+            cam_cfg = RealSenseCameraConfig(
+                fps=self.robot_cfg.fps,
+                width=self.robot_cfg.width,
+                height=self.robot_cfg.height,
+                buffer_size=self.robot_cfg.camera_buffer,
+                serial_number_or_name=serial,
+            )
+            cam = RealSenseCamera(cam_cfg)
+            cam.connect()
+            cam._start_read_thread()
+            return cam
+
+        self.scene_camera = create_camera(self.robot_cfg.scene_camera_id)
+        self.wrist_camera = create_camera(self.robot_cfg.wrist_camera_id)
+
+    def update_sensors(self) -> None:
+        period = 1.0 / max(1, int(self.robot_cfg.img_update_rate))
+        next_t = time.time()
+        while not self._stop_event.is_set():
+            scene_color = None
+            scene_depth = None
+            wrist_color = None
+            if self.scene_camera and not self.scene_camera.frame_buffer.empty():
+                frame = self.scene_camera.frame_buffer.queue[-1]
+                scene_color = frame_field(frame, "color", "rgb", "image")
+                scene_depth = frame_field(frame, "depth", "depth_image", "depth_frame")
+            if self.wrist_camera and not self.wrist_camera.frame_buffer.empty():
+                frame = self.wrist_camera.frame_buffer.queue[-1]
+                wrist_color = frame_field(frame, "color", "rgb", "image")
+
+            with self._sensor_lock:
+                if scene_color is not None:
+                    self.scene_color = np.asarray(scene_color).copy()
+                if scene_depth is not None:
+                    self.scene_depth = np.asarray(scene_depth).copy()
+                if wrist_color is not None:
+                    self.wrist_color = np.asarray(wrist_color).copy()
+
+            next_t += period
+            time.sleep(max(next_t - time.time(), 0.001))
+
+    def read_observation(self) -> Dict[str, Any]:
+        with self._sensor_lock:
+            scene_color = None if self.scene_color is None else self.scene_color.copy()
+            scene_depth = None if self.scene_depth is None else self.scene_depth.copy()
+            wrist_color = None if self.wrist_color is None else self.wrist_color.copy()
+        if scene_color is None or scene_depth is None:
+            raise RuntimeError("Waiting for scene camera color/depth frames.")
+
+        state = self.robot.read_state()
+        eef_pos, eef_quat = parse_eef_state(state)
+        point_cloud = self.pc_builder.build(scene_depth, scene_color)
+        observation = {
+            "point_cloud": point_cloud,
+            "robot0_eef_pos": eef_pos,
+            "robot0_eef_quat": eef_quat,
+            "robot0_gripper_qpos": gripper_qpos_from_width(getattr(state, "gripper_width")),
+            "gripper_width": float(np.asarray(getattr(state, "gripper_width")).reshape(-1)[0]),
+            "qpos": np.asarray(getattr(state, "joint_positions"), dtype=np.float32),
+        }
+        if wrist_color is not None:
+            observation["wrist_image"] = image_to_rgb(wrist_color, self.pc_cfg.color_order)
+        return observation
+
+    def convert_rotation_for_robot(self, action: np.ndarray) -> np.ndarray:
+        action = np.asarray(action, dtype=np.float32).copy()
+        # DP3 returns rotvec because the training HDF5 stores action rotations as rotvec.
+        # The existing FR3 action mapping consumes 7D position-orientation-gripper vectors.
+        return action
+
+    def merge_actions(self, actions: np.ndarray) -> np.ndarray:
+        merge_count = max(1, int(self.task_cfg.merge_count))
+        if merge_count == 1:
+            return actions
+        merged = []
+        usable = (len(actions) // merge_count) * merge_count
+        for start in range(0, usable, merge_count):
+            chunk = actions[start : start + merge_count]
+            pos = chunk[-1, :3]
+            rot = chunk[-1, 3:6]
+            gripper = chunk[-1, 6:7]
+            merged.append(np.concatenate([pos, rot, gripper], axis=0))
+        return np.asarray(merged, dtype=np.float32)
+
+    def move(self, action: np.ndarray) -> None:
+        action = self.convert_rotation_for_robot(action)
+        mapped = self.action_mapping[self.robot_cfg.action_mode](action)
+        self.robot.send_action(mapped, asynchronous=self.robot_cfg.asynchronous)
+
+    def control_loop(self) -> None:
+        period = 1.0 / max(1, int(self.task_cfg.control_hz))
+        next_t = time.time()
+        while not self._stop_event.is_set():
+            try:
+                obs = self.read_observation()
+                actions, predicted = self.policy_client.inference(obs)
+                del predicted
+                actions = self.merge_actions(actions[: self.task_cfg.action_horizon])
+                print(f"DP3 raw action[0]: {actions[0]}")
+                if self.task_cfg.execute_actions:
+                    for action in actions:
+                        self.move(action)
+            except RuntimeError as exc:
+                print(exc)
+            except Exception as exc:
+                logging.exception("DP3 control loop failed: %s", exc)
+
+            next_t += period
+            sleep_time = next_t - time.time()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            else:
+                next_t = time.time()
+
+    def run(self) -> None:
+        self._threads = [
+            threading.Thread(target=self.update_sensors, name="update_sensors", daemon=True),
+            threading.Thread(target=self.control_loop, name="dp3_control_loop", daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+        start = time.time()
+        try:
+            while True:
+                if self.task_cfg.run_seconds and time.time() - start > self.task_cfg.run_seconds:
+                    break
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            print("Stopping due to KeyboardInterrupt.")
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+        for cam in (self.scene_camera, self.wrist_camera):
+            try:
+                if cam is not None:
+                    cam.disconnect()
+            except Exception:
+                pass
+        try:
+            if self.robot is not None:
+                self.robot.disconnect()
+        except Exception:
+            pass
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="RealBot client for DP3 websocket policy inference.")
+    parser.add_argument("--server-host", default=TaskConfig.server_host)
+    parser.add_argument("--server-port", type=int, default=TaskConfig.server_port)
+    parser.add_argument("--task-description", default=TaskConfig.task_description)
+    parser.add_argument("--run-seconds", type=float, default=TaskConfig.run_seconds)
+    parser.add_argument("--control-hz", type=int, default=TaskConfig.control_hz)
+    parser.add_argument("--dry-run", action="store_true", help="Run inference but do not send actions to the robot.")
+    parser.add_argument("--action-horizon", type=int, default=TaskConfig.action_horizon)
+    parser.add_argument("--merge-count", type=int, default=TaskConfig.merge_count)
+
+    parser.add_argument("--robot-ip", default=FR3Config.robot_ip)
+    parser.add_argument("--scene-camera-id", default=FR3Config.scene_camera_id)
+    parser.add_argument("--wrist-camera-id", default=FR3Config.wrist_camera_id)
+    parser.add_argument(
+        "--action-mode",
+        choices=("POSITION_DELTA", "JOINT_DELTA", "POSITION_ABSOLUTE", "JOINT_ABSOLUTE"),
+        default=FR3Config.action_mode,
+    )
+    parser.add_argument("--no-home", action="store_true")
+
+    parser.add_argument("--intrinsics-json", type=Path, default=DEFAULT_INTRINSICS)
+    parser.add_argument("--camera-name", default=PointCloudConfig.camera_name)
+    parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS)
+    parser.add_argument("--invert-extrinsics", action="store_true")
+    parser.add_argument("--depth-scale", type=float, default=None)
+    parser.add_argument("--num-points", type=int, default=PointCloudConfig.num_points)
+    parser.add_argument("--min-depth", type=float, default=PointCloudConfig.min_depth)
+    parser.add_argument("--max-depth", type=float, default=PointCloudConfig.max_depth)
+    parser.add_argument("--z-min", type=float, default=PointCloudConfig.z_min)
+    parser.add_argument("--stride", type=int, default=PointCloudConfig.stride)
+    parser.add_argument("--color-mode", choices=("recorder-crop", "resize-to-depth", "none"), default=PointCloudConfig.color_mode)
+    parser.add_argument("--recorder-crop-size", type=int, default=PointCloudConfig.recorder_crop_size)
+    parser.add_argument("--color-order", choices=("rgb", "bgr"), default=PointCloudConfig.color_order)
+    return parser.parse_args()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, force=True)
+    args = parse_args()
+    robot_cfg = FR3Config(
+        robot_ip=args.robot_ip,
+        scene_camera_id=args.scene_camera_id,
+        wrist_camera_id=args.wrist_camera_id,
+        action_mode=args.action_mode,
+        home=not args.no_home,
+    )
+    task_cfg = TaskConfig(
+        server_host=args.server_host,
+        server_port=args.server_port,
+        task_description=args.task_description,
+        run_seconds=args.run_seconds,
+        control_hz=args.control_hz,
+        execute_actions=not args.dry_run,
+        action_horizon=args.action_horizon,
+        merge_count=args.merge_count,
+    )
+    pc_cfg = PointCloudConfig(
+        camera_name=args.camera_name,
+        intrinsics_json=args.intrinsics_json,
+        extrinsics=args.extrinsics,
+        invert_extrinsics=args.invert_extrinsics,
+        depth_scale=args.depth_scale,
+        num_points=args.num_points,
+        min_depth=args.min_depth,
+        max_depth=args.max_depth,
+        z_min=args.z_min,
+        stride=args.stride,
+        color_mode=args.color_mode,
+        recorder_crop_size=args.recorder_crop_size,
+        color_order=args.color_order,
+    )
+    client = DP3RealBotClient(robot_cfg, task_cfg, pc_cfg)
+    client.run()
+
+
+if __name__ == "__main__":
+    main()
