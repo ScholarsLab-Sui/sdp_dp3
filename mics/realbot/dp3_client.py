@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 
 import cv2
 import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 warnings.filterwarnings("ignore", message="Pandas requires version .*")
 
@@ -70,7 +71,7 @@ class FR3Config:
     camera_buffer: int = 5
     img_update_rate: int = 15
 
-    action_mode: str = "POSITION_ABSOLUTE"
+    action_mode: str = "POSITION_DELTA"
     asynchronous: bool = False
 
 
@@ -82,8 +83,10 @@ class TaskConfig:
     run_seconds: float = 600.0
     control_hz: int = 5
     execute_actions: bool = True
-    action_horizon: int = 2
-    merge_count: int = 1
+    action_horizon: int = 8
+    merge_count: int = 4
+    action_input: str = "absolute"
+    gripper_close_threshold: float = 0.9
 
 
 @dataclass
@@ -215,6 +218,7 @@ class DP3RealBotClient:
         self.scene_color = None
         self.scene_depth = None
         self.wrist_color = None
+        self.current_gripper_state = 0
         self._sensor_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._threads = []
@@ -254,13 +258,19 @@ class DP3RealBotClient:
         )
         self.robot = FR3Robot(robot_conf)
         self.robot.connect()
-        self.robot.read_state()
+        state = self.robot.read_state()
         self.robot._start_read_thread()
+        try:
+            gripper_width = float(np.asarray(getattr(state, "gripper_width"), dtype=np.float32).reshape(-1)[0])
+            self.current_gripper_state = 1 if gripper_width < 0.02 else 0
+        except Exception:
+            self.current_gripper_state = 0
         if self.robot_cfg.home:
             self.robot.home()
             self.robot.gripper.open(0.1)
+            self.current_gripper_state = 0
 
-        def create_camera(serial: Optional[str]):
+        def create_camera(serial: Optional[str], use_depth: bool = False):
             if serial is None:
                 return None
             cam_cfg = RealSenseCameraConfig(
@@ -269,13 +279,14 @@ class DP3RealBotClient:
                 height=self.robot_cfg.height,
                 buffer_size=self.robot_cfg.camera_buffer,
                 serial_number_or_name=serial,
+                use_depth=use_depth,
             )
             cam = RealSenseCamera(cam_cfg)
             cam.connect()
             cam._start_read_thread()
             return cam
 
-        self.scene_camera = create_camera(self.robot_cfg.scene_camera_id)
+        self.scene_camera = create_camera(self.robot_cfg.scene_camera_id, use_depth=True)
         self.wrist_camera = create_camera(self.robot_cfg.wrist_camera_id)
 
     def update_sensors(self) -> None:
@@ -327,10 +338,37 @@ class DP3RealBotClient:
             observation["wrist_image"] = image_to_rgb(wrist_color, self.pc_cfg.color_order)
         return observation
 
+    def _gripper_command_to_target(self, command: float) -> float:
+        command = float(command)
+        if command >= self.task_cfg.gripper_close_threshold:
+            return 1.0
+        return 0.0
+
     def convert_rotation_for_robot(self, action: np.ndarray) -> np.ndarray:
-        action = np.asarray(action, dtype=np.float32).copy()
-        # DP3 returns rotvec because the training HDF5 stores action rotations as rotvec.
-        # The existing FR3 action mapping consumes 7D position-orientation-gripper vectors.
+        action = np.asarray(action, dtype=np.float32).reshape(-1).copy()
+        if self.robot_cfg.action_mode in ("POSITION_DELTA", "POSITION_ABSOLUTE") and action.size < 7:
+            raise ValueError(f"DP3 position action expects at least 7 values, got {action.size}")
+
+        if self.robot_cfg.action_mode == "POSITION_DELTA":
+            gripper_target = self._gripper_command_to_target(action[-1])
+            if self.task_cfg.action_input == "absolute":
+                state = self.robot.read_state()
+                current_pos, current_quat = parse_eef_state(state)
+                current_rot = R.from_quat(current_quat)
+                target_rot = R.from_rotvec(action[3:6])
+                delta_pos = action[:3] - current_pos
+                delta_quat = (current_rot.inv() * target_rot).as_quat()
+            elif self.task_cfg.action_input == "delta":
+                delta_pos = action[:3]
+                delta_quat = R.from_rotvec(action[3:6]).as_quat()
+            else:
+                raise ValueError(f"Unsupported DP3 action input mode: {self.task_cfg.action_input}")
+            return np.concatenate([delta_pos, delta_quat, [gripper_target]]).astype(np.float32)
+
+        if self.robot_cfg.action_mode == "POSITION_ABSOLUTE":
+            euler_deg = R.from_rotvec(action[3:6]).as_euler("xyz", degrees=True)
+            return np.concatenate([action[:3], euler_deg, [action[-1]]]).astype(np.float32)
+
         return action
 
     def merge_actions(self, actions: np.ndarray) -> np.ndarray:
@@ -341,15 +379,41 @@ class DP3RealBotClient:
         usable = (len(actions) // merge_count) * merge_count
         for start in range(0, usable, merge_count):
             chunk = actions[start : start + merge_count]
-            pos = chunk[-1, :3]
-            rot = chunk[-1, 3:6]
+            if self.task_cfg.action_input == "delta":
+                pos = np.sum(chunk[:, :3], axis=0)
+                composed_rot = R.identity()
+                for rotvec in chunk[:, 3:6]:
+                    composed_rot = composed_rot * R.from_rotvec(rotvec)
+                rot = composed_rot.as_rotvec()
+            else:
+                pos = chunk[-1, :3]
+                rot = chunk[-1, 3:6]
             gripper = chunk[-1, 6:7]
             merged.append(np.concatenate([pos, rot, gripper], axis=0))
         return np.asarray(merged, dtype=np.float32)
 
-    def move(self, action: np.ndarray) -> None:
-        action = self.convert_rotation_for_robot(action)
-        mapped = self.action_mapping[self.robot_cfg.action_mode](action)
+    def move(self, action: np.ndarray, execute: bool = True) -> None:
+        robot_action = self.convert_rotation_for_robot(action)
+        if self.robot_cfg.action_mode == "POSITION_DELTA":
+            delta_rotvec = R.from_quat(robot_action[3:7]).as_rotvec()
+            print(
+                "DP3 delta action:",
+                np.concatenate([robot_action[:3], delta_rotvec, robot_action[-1:]]),
+            )
+        else:
+            print("DP3 robot action:", robot_action)
+
+        gripper_state_before_mapping = self.current_gripper_state
+        mapped = self.action_mapping[self.robot_cfg.action_mode](robot_action)
+        if not execute:
+            self.current_gripper_state = gripper_state_before_mapping
+        if mapped.cartesian_positions is not None:
+            print(f"FR3 mapped cartesian ({mapped.action_mode}): {np.asarray(mapped.cartesian_positions)}")
+        elif mapped.joint_positions is not None:
+            print(f"FR3 mapped joints ({mapped.action_mode}): {np.asarray(mapped.joint_positions)}")
+        if not execute:
+            print("DRY RUN: not sending action to robot.")
+            return
         self.robot.send_action(mapped, asynchronous=self.robot_cfg.asynchronous)
 
     def control_loop(self) -> None:
@@ -361,10 +425,10 @@ class DP3RealBotClient:
                 actions, predicted = self.policy_client.inference(obs)
                 del predicted
                 actions = self.merge_actions(actions[: self.task_cfg.action_horizon])
-                print(f"DP3 raw action[0]: {actions[0]}")
-                if self.task_cfg.execute_actions:
-                    for action in actions:
-                        self.move(action)
+                print(f"DP3 merged actions: {len(actions)} from horizon {self.task_cfg.action_horizon}")
+                print(f"DP3 merged action[0]: {actions[0]}")
+                for action in actions:
+                    self.move(action, execute=self.task_cfg.execute_actions)
             except RuntimeError as exc:
                 print(exc)
             except Exception as exc:
@@ -422,6 +486,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Run inference but do not send actions to the robot.")
     parser.add_argument("--action-horizon", type=int, default=TaskConfig.action_horizon)
     parser.add_argument("--merge-count", type=int, default=TaskConfig.merge_count)
+    parser.add_argument("--gripper-close-threshold", type=float, default=TaskConfig.gripper_close_threshold)
+    parser.add_argument(
+        "--action-input",
+        choices=("absolute", "delta"),
+        default=TaskConfig.action_input,
+        help="Interpret DP3 position actions as absolute target poses or delta poses before robot mapping.",
+    )
 
     parser.add_argument("--robot-ip", default=FR3Config.robot_ip)
     parser.add_argument("--scene-camera-id", default=FR3Config.scene_camera_id)
@@ -468,6 +539,8 @@ def main() -> None:
         execute_actions=not args.dry_run,
         action_horizon=args.action_horizon,
         merge_count=args.merge_count,
+        action_input=args.action_input,
+        gripper_close_threshold=args.gripper_close_threshold,
     )
     pc_cfg = PointCloudConfig(
         camera_name=args.camera_name,
