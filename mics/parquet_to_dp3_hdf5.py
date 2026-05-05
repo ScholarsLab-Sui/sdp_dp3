@@ -432,7 +432,6 @@ def pointcloud_from_row(
     camera: str,
     intrinsics: tuple[float, float, float, float, float],
     transform: np.ndarray,
-    num_points: int,
     z_min: float,
     min_depth: float,
     max_depth: float,
@@ -440,8 +439,7 @@ def pointcloud_from_row(
     color_mode: str,
     recorder_crop_size: int,
     swap_color_channels: bool,
-    rng: np.random.Generator,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     depth = decode_depth(row[f"{camera}/depth"])
     if depth is None:
         raise ValueError(f"Could not decode {camera}/depth")
@@ -480,11 +478,60 @@ def pointcloud_from_row(
     if len(points) == 0:
         raise ValueError("Point cloud is empty after filtering")
 
+    return points.astype(np.float32), colors.astype(np.uint8)
+
+
+def sample_point_cloud(
+    points: np.ndarray,
+    colors: np.ndarray,
+    num_points: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
     replace = len(points) < num_points
     indices = rng.choice(len(points), size=num_points, replace=replace)
     points = points[indices].astype(np.float32)
     colors = colors[indices].astype(np.float32) / 255.0
     return np.concatenate([points, colors], axis=-1).astype(np.float32)
+
+
+def voxel_from_cloud(
+    points: np.ndarray,
+    colors: np.ndarray,
+    bounds: np.ndarray,
+    resolution: int,
+) -> np.ndarray:
+    bounds = np.asarray(bounds, dtype=np.float32).reshape(2, 3)
+    lower = bounds[0]
+    upper = bounds[1]
+    extent = upper - lower
+    if np.any(extent <= 0):
+        raise ValueError(f"Invalid voxel bounds: {bounds.reshape(-1).tolist()}")
+
+    valid = np.all((points >= lower) & (points < upper), axis=1)
+    voxel = np.zeros((4, resolution, resolution, resolution), dtype=np.uint8)
+    if not np.any(valid):
+        return voxel
+
+    rel = (points[valid] - lower) / extent
+    indices = np.floor(rel * resolution).astype(np.int64)
+    indices = np.clip(indices, 0, resolution - 1)
+    ix, iy, iz = indices[:, 0], indices[:, 1], indices[:, 2]
+
+    voxel[0, ix, iy, iz] = 1
+    flat_idx = np.ravel_multi_index((ix, iy, iz), (resolution, resolution, resolution))
+    rgb_sum = np.zeros((resolution ** 3, 3), dtype=np.float64)
+    counts = np.zeros((resolution ** 3,), dtype=np.int64)
+    np.add.at(rgb_sum, flat_idx, colors[valid].astype(np.float64))
+    np.add.at(counts, flat_idx, 1)
+
+    occupied = counts > 0
+    averaged = np.zeros_like(rgb_sum, dtype=np.uint8)
+    averaged[occupied] = np.clip(np.rint(rgb_sum[occupied] / counts[occupied, None]), 0, 255).astype(np.uint8)
+    rgb_grid = averaged.reshape(resolution, resolution, resolution, 3)
+    voxel[1] = rgb_grid[..., 0]
+    voxel[2] = rgb_grid[..., 1]
+    voxel[3] = rgb_grid[..., 2]
+    return voxel
 
 
 def gripper_qpos(width: float, mode: str) -> np.ndarray:
@@ -545,6 +592,7 @@ def build_episode(
     eef_quat = []
     gripper = []
     point_clouds = []
+    voxels = []
     eye_images = []
 
     image_key = args.eye_image_key
@@ -560,12 +608,11 @@ def build_episode(
         action = np.concatenate([action_pos, action_rotvec, [command]]).astype(np.float32)
 
         rng = np.random.default_rng(args.seed + episode_idx * 100000 + local_idx)
-        point_cloud = pointcloud_from_row(
+        scene_points, scene_colors = pointcloud_from_row(
             row=row,
             camera=args.pointcloud_camera,
             intrinsics=intrinsics,
             transform=transform,
-            num_points=args.num_points,
             z_min=args.z_min,
             min_depth=args.min_depth,
             max_depth=args.max_depth,
@@ -573,8 +620,22 @@ def build_episode(
             color_mode=args.color_mode,
             recorder_crop_size=args.recorder_crop_size,
             swap_color_channels=args.swap_pointcloud_color_channels,
+        )
+        point_cloud = sample_point_cloud(
+            points=scene_points,
+            colors=scene_colors,
+            num_points=args.num_points,
             rng=rng,
         )
+        if args.write_voxels:
+            voxels.append(
+                voxel_from_cloud(
+                    points=scene_points,
+                    colors=scene_colors,
+                    bounds=np.asarray(args.voxel_bounds, dtype=np.float32),
+                    resolution=args.voxel_resolution,
+                )
+            )
 
         image = decode_image(row.get(image_key))
         if image is None and fallback_image_key != image_key:
@@ -594,6 +655,7 @@ def build_episode(
         "robot0_gripper_qpos": np.stack(gripper, axis=0).astype(np.float32),
         "point_cloud": np.stack(point_clouds, axis=0).astype(np.float32),
         "robot0_eye_in_hand_image": np.stack(eye_images, axis=0).astype(np.uint8),
+        **({"voxels": np.stack(voxels, axis=0).astype(np.uint8)} if args.write_voxels else {}),
     }
 
 
@@ -608,6 +670,8 @@ def write_demo(data_group: h5py.Group, demo_idx: int, episode: dict[str, np.ndar
     obs.create_dataset("robot0_eef_quat", data=episode["robot0_eef_quat"], compression=compression)
     obs.create_dataset("robot0_gripper_qpos", data=episode["robot0_gripper_qpos"], compression=compression)
     obs.create_dataset("point_cloud", data=episode["point_cloud"], compression=compression)
+    if "voxels" in episode:
+        obs.create_dataset("voxels", data=episode["voxels"], compression=compression)
     obs.create_dataset("robot0_eye_in_hand_image", data=episode["robot0_eye_in_hand_image"], compression=compression)
     return int(episode["actions"].shape[0])
 
@@ -654,6 +718,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--recorder-crop-size", type=int, default=480)
     parser.add_argument("--swap-pointcloud-color-channels", action="store_true")
     parser.add_argument("--image-size", type=int, default=84)
+    parser.add_argument(
+        "--write-voxels",
+        action="store_true",
+        help="Also write obs/voxels for EquiDPUNet-style voxel training.",
+    )
+    parser.add_argument(
+        "--voxel-resolution",
+        type=int,
+        default=64,
+        help="Voxel grid resolution. EquiDPUNet configs expect 64.",
+    )
+    parser.add_argument(
+        "--voxel-bounds",
+        type=float,
+        nargs=6,
+        metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"),
+        default=(-0.5, -0.5, 0.0, 0.5, 0.5, 0.8),
+        help="Fixed world-space voxel bounds in meters.",
+    )
 
     parser.add_argument("--filter-pos-scale", type=float, default=100.0)
     parser.add_argument("--eps-pos", type=float, default=1.0)
@@ -679,6 +762,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         parquet_files = parquet_files[:args.max_episodes]
     if not parquet_files:
         raise FileNotFoundError(f"No parquet files found under {args.input}")
+    if args.voxel_resolution <= 0:
+        raise ValueError("--voxel-resolution must be positive.")
+    voxel_bounds = np.asarray(args.voxel_bounds, dtype=np.float32).reshape(2, 3)
+    if np.any(voxel_bounds[1] <= voxel_bounds[0]):
+        raise ValueError("--voxel-bounds must be XMIN YMIN ZMIN XMAX YMAX ZMAX with max > min.")
 
     output = args.output.expanduser()
     ensure_dir(output.parent)
@@ -689,17 +777,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Found {len(parquet_files)} parquet episode(s).")
     print(f"Output: {output}")
     print(f"Point cloud: camera={args.pointcloud_camera}, num_points={args.num_points}, z_min={args.z_min}")
+    if args.write_voxels:
+        print(f"Voxels: resolution={args.voxel_resolution}, bounds={list(args.voxel_bounds)}")
 
     total_samples = 0
     written = 0
     with h5py.File(output, "w") as h5:
         data_group = h5.create_group("data")
-        h5.attrs["format"] = "dp3_realbot_point_cloud"
+        h5.attrs["format"] = "dp3_realbot_point_cloud_voxel" if args.write_voxels else "dp3_realbot_point_cloud"
         h5.attrs["num_points"] = int(args.num_points)
         h5.attrs["pointcloud_camera"] = args.pointcloud_camera
         h5.attrs["z_min"] = float(args.z_min)
         h5.attrs["eye_image_input_color_order"] = args.eye_image_color_order
         h5.attrs["eye_image_stored_color_order"] = "rgb"
+        h5.attrs["has_voxels"] = bool(args.write_voxels)
+        if args.write_voxels:
+            h5.attrs["voxel_resolution"] = int(args.voxel_resolution)
+            h5.attrs["voxel_bounds"] = np.asarray(args.voxel_bounds, dtype=np.float32)
+            h5.attrs["voxel_axis_order"] = "xyz"
+            h5.attrs["voxel_channels"] = "occupancy,r,g,b"
 
         for parquet_path in parquet_files:
             try:

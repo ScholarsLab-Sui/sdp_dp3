@@ -13,6 +13,7 @@ sys.stderr = open(sys.stderr.fileno(), mode='w', buffering=1)
 import copy
 import os
 import pathlib
+import random
 import time
 
 os.environ['WANDB_API_KEY'] = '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'
@@ -31,7 +32,7 @@ from sdp.common.pytorch_util import dict_apply, optimizer_to
 from sdp.dataset.base_dataset import BaseImageDataset
 from sdp.model.diffusion.ema_model import EMAModel
 from sdp.model.common.lr_scheduler import get_scheduler
-from sdp.workspace.train_dp3_workspace import TrainDP3Workspace
+from sdp.workspace.base_workspace import BaseWorkspace
 
 max_steps = {
     'stack_d1': 400,
@@ -79,8 +80,68 @@ OmegaConf.register_new_resolver("get_ws_y_center", get_ws_y_center, replace=True
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
 
-class TrainRealBotDP3Workspace(TrainDP3Workspace):
-    """DP3 training loop for real-robot data where no eval environment exists."""
+class TrainRealBotWorkspace(BaseWorkspace):
+    """Generic training loop for real-robot data where no eval environment exists."""
+
+    include_keys = ['global_step', 'epoch']
+    exclude_keys = tuple()
+
+    def __init__(self, cfg: OmegaConf, output_dir=None):
+        super().__init__(cfg, output_dir=output_dir)
+
+        seed = cfg.training.seed
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        random.seed(seed)
+
+        self.model = hydra.utils.instantiate(cfg.policy)
+
+        self.ema_model = None
+        if cfg.training.use_ema:
+            try:
+                self.ema_model = copy.deepcopy(self.model)
+            except Exception:
+                self.ema_model = hydra.utils.instantiate(cfg.policy)
+
+        self.optimizer = self._make_optimizer(cfg)
+        self.global_step = 0
+        self.epoch = 0
+
+    def _make_optimizer(self, cfg: OmegaConf):
+        optimizer_cfg = cfg.optimizer
+        if '_target_' in optimizer_cfg:
+            return hydra.utils.instantiate(
+                optimizer_cfg, params=self.model.parameters())
+        if hasattr(self.model, 'get_optimizer'):
+            optimizer_kwargs = OmegaConf.to_container(
+                optimizer_cfg, resolve=True)
+            return self.model.get_optimizer(**optimizer_kwargs)
+
+        optimizer_kwargs = OmegaConf.to_container(
+            optimizer_cfg, resolve=True)
+        if 'learning_rate' in optimizer_kwargs and 'lr' not in optimizer_kwargs:
+            optimizer_kwargs['lr'] = optimizer_kwargs.pop('learning_rate')
+        return torch.optim.AdamW(self.model.parameters(), **optimizer_kwargs)
+
+    @staticmethod
+    def _unpack_loss(loss_result):
+        if isinstance(loss_result, (tuple, list)):
+            raw_loss = loss_result[0]
+            loss_dict = loss_result[1] if len(loss_result) > 1 else {}
+        else:
+            raw_loss = loss_result
+            loss_dict = {}
+        if loss_dict is None:
+            loss_dict = {}
+        if not isinstance(loss_dict, dict):
+            loss_dict = {'loss_aux': loss_dict}
+        return raw_loss, loss_dict
+
+    @staticmethod
+    def _to_log_value(value):
+        if isinstance(value, torch.Tensor) and value.numel() == 1:
+            return value.item()
+        return value
 
     def run(self):
         cfg = copy.deepcopy(self.cfg)
@@ -97,7 +158,7 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
             latest_ckpt_path = self.get_checkpoint_path()
             if latest_ckpt_path.is_file():
                 print(f"Resuming from checkpoint {latest_ckpt_path}")
-                self.load_checkpoint(path=latest_ckpt_path)
+                self.load_checkpoint(path=latest_ckpt_path, map_location='cpu')
 
         dataset: BaseImageDataset
         dataset = hydra.utils.instantiate(cfg.task.dataset)
@@ -166,7 +227,8 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
                     batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
 
                     t1_1 = time.time()
-                    raw_loss, loss_dict = self.model.compute_loss(batch)
+                    raw_loss, loss_dict = self._unpack_loss(
+                        self.model.compute_loss(batch))
                     loss = raw_loss / cfg.training.gradient_accumulate_every
                     loss.backward()
 
@@ -191,7 +253,10 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
                         'lr': lr_scheduler.get_last_lr()[0]
                     }
                     t1_5 = time.time()
-                    step_log.update(loss_dict)
+                    step_log.update({
+                        key: self._to_log_value(value)
+                        for key, value in loss_dict.items()
+                    })
                     t2 = time.time()
 
                     if verbose:
@@ -215,14 +280,15 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
             step_log['test_mean_score'] = -train_loss
 
             epoch_to_save = self.epoch + 1
-            if (epoch_to_save % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt:
+            save_ckpt = cfg.checkpoint.get('save_ckpt', True)
+            if (epoch_to_save % cfg.training.checkpoint_every) == 0 and save_ckpt:
                 periodic_ckpt_path = pathlib.Path(self.output_dir).joinpath(
                     'checkpoints', f'epoch={epoch_to_save:04d}.ckpt')
-                self.save_checkpoint(path=periodic_ckpt_path)
+                self.save_checkpoint(path=periodic_ckpt_path, use_thread=False)
 
-                if cfg.checkpoint.save_last_ckpt:
-                    self.save_checkpoint()
-                if cfg.checkpoint.save_last_snapshot:
+                if cfg.checkpoint.get('save_last_ckpt', True):
+                    self.save_checkpoint(use_thread=False)
+                if cfg.checkpoint.get('save_last_snapshot', False):
                     self.save_snapshot()
 
                 metric_dict = dict()
@@ -233,7 +299,7 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
 
                 topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
                 if topk_ckpt_path is not None:
-                    self.save_checkpoint(path=topk_ckpt_path)
+                    self.save_checkpoint(path=topk_ckpt_path, use_thread=False)
 
             wandb_run.log(step_log, step=self.global_step)
             self.global_step += 1
@@ -257,7 +323,7 @@ def main(cfg: OmegaConf):
     prepare_realbot_config(cfg)
     OmegaConf.resolve(cfg)
 
-    workspace = TrainRealBotDP3Workspace(cfg)
+    workspace = TrainRealBotWorkspace(cfg)
     workspace.run()
 
 

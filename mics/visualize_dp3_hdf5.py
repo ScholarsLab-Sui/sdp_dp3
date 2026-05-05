@@ -35,6 +35,7 @@ OBS_KEYS = (
     "robot0_eef_quat",
     "robot0_gripper_qpos",
     "point_cloud",
+    "voxels",
     "robot0_eye_in_hand_image",
 )
 ACTION_NAMES = ("x", "y", "z", "rx", "ry", "rz", "gripper")
@@ -42,6 +43,7 @@ EEF_POS_NAMES = ("x", "y", "z")
 EEF_QUAT_NAMES = ("qx", "qy", "qz", "qw")
 GRIPPER_NAMES = ("left", "right")
 POINT_CLOUD_NAMES = ("x", "y", "z", "r", "g", "b")
+VOXEL_NAMES = ("occupancy", "r", "g", "b")
 IMAGE_CHANNEL_NAMES = ("r", "g", "b", "a")
 
 
@@ -211,6 +213,7 @@ def file_overview(path_text: str, mtime_ns: int) -> Dict[str, Any]:
                 obs = group_or_none(demo, "obs")
                 actions = dataset_or_none(demo, "actions")
                 point_cloud = dataset_or_none(obs, "point_cloud")
+                voxels = dataset_or_none(obs, "voxels")
                 image = dataset_or_none(obs, "robot0_eye_in_hand_image")
                 eef_pos = dataset_or_none(obs, "robot0_eef_pos")
                 eef_quat = dataset_or_none(obs, "robot0_eef_quat")
@@ -228,6 +231,8 @@ def file_overview(path_text: str, mtime_ns: int) -> Dict[str, Any]:
                         "gripper": shape_text(gripper),
                         "point_cloud": shape_text(point_cloud),
                         "point_cloud_dtype": dtype_text(point_cloud),
+                        "voxels": shape_text(voxels),
+                        "voxels_dtype": dtype_text(voxels),
                         "image": shape_text(image),
                         "image_dtype": dtype_text(image),
                     }
@@ -290,7 +295,7 @@ def load_demo_lowdim(path_text: str, mtime_ns: int, demo_name: str) -> Dict[str,
             if dataset is None:
                 result["missing"].append(f"obs/{key}")
                 continue
-            if key in ("point_cloud", "robot0_eye_in_hand_image"):
+            if key in ("point_cloud", "voxels", "robot0_eye_in_hand_image"):
                 result["arrays"][key] = {
                     "shape": dataset.shape,
                     "dtype": str(dataset.dtype),
@@ -303,13 +308,25 @@ def load_demo_lowdim(path_text: str, mtime_ns: int, demo_name: str) -> Dict[str,
 
 
 @cache_data(show_spinner=False)
-def load_frame(path_text: str, mtime_ns: int, demo_name: str, frame_idx: int) -> Dict[str, Optional[np.ndarray]]:
+def load_frame(path_text: str, mtime_ns: int, demo_name: str, frame_idx: int) -> Dict[str, Any]:
     del mtime_ns
-    frame: Dict[str, Optional[np.ndarray]] = {"point_cloud": None, "image": None}
+    frame: Dict[str, Any] = {
+        "point_cloud": None,
+        "voxels": None,
+        "image": None,
+        "voxel_bounds": None,
+        "voxel_axis_order": "xyz",
+    }
     with h5py.File(path_text, "r") as h5:
+        if "voxel_bounds" in h5.attrs:
+            frame["voxel_bounds"] = np.asarray(h5.attrs["voxel_bounds"], dtype=np.float32)
+        if "voxel_axis_order" in h5.attrs:
+            frame["voxel_axis_order"] = str(h5_value_to_python(h5.attrs["voxel_axis_order"]))
         obs = h5["data"][demo_name].get("obs")
         if obs is not None and "point_cloud" in obs:
             frame["point_cloud"] = obs["point_cloud"][frame_idx]
+        if obs is not None and "voxels" in obs:
+            frame["voxels"] = obs["voxels"][frame_idx]
         if obs is not None and "robot0_eye_in_hand_image" in obs:
             frame["image"] = obs["robot0_eye_in_hand_image"][frame_idx]
     return frame
@@ -452,6 +469,42 @@ def split_point_cloud(point_cloud: np.ndarray, color_channels: str = "rgb") -> T
             colors = colors[..., ::-1]
         colors = np.clip(colors, 0.0, 1.0)
     return points, colors
+
+
+def voxel_to_point_cloud(
+    voxels: np.ndarray,
+    bounds: Optional[np.ndarray] = None,
+    color_channels: str = "rgb",
+) -> np.ndarray:
+    if voxels is None or voxels.size == 0:
+        return np.empty((0, 6), dtype=np.float32)
+    voxel_arr = np.asarray(voxels)
+    if voxel_arr.ndim != 4 or voxel_arr.shape[0] < 1:
+        return np.empty((0, 6), dtype=np.float32)
+
+    occupied = voxel_arr[0] > 0
+    indices = np.argwhere(occupied)
+    if indices.size == 0:
+        return np.empty((0, 6), dtype=np.float32)
+
+    resolution = np.asarray(voxel_arr.shape[1:], dtype=np.float32)
+    if bounds is not None:
+        bounds_arr = np.asarray(bounds, dtype=np.float32).reshape(2, 3)
+        lower = bounds_arr[0]
+        upper = bounds_arr[1]
+        points = lower + (indices.astype(np.float32) + 0.5) * ((upper - lower) / resolution)
+    else:
+        points = indices.astype(np.float32)
+
+    colors = np.full((indices.shape[0], 3), 0.8, dtype=np.float32)
+    if voxel_arr.shape[0] >= 4:
+        colors = voxel_arr[1:4, indices[:, 0], indices[:, 1], indices[:, 2]].T.astype(np.float32)
+        if safe_max(colors) is not None and safe_max(colors) > 1.5:
+            colors /= 255.0
+        if color_channels == "bgr":
+            colors = colors[..., ::-1]
+        colors = np.clip(colors, 0.0, 1.0)
+    return np.concatenate([points.astype(np.float32), colors.astype(np.float32)], axis=-1)
 
 
 def point_colors(
@@ -693,6 +746,62 @@ def pointcloud_summary(point_cloud: Optional[np.ndarray]) -> List[Dict[str, Any]
     return rows
 
 
+def voxel_channel_stats(name: str, voxels: np.ndarray) -> List[Dict[str, Any]]:
+    arr = np.asarray(voxels)
+    if arr.size == 0:
+        return []
+    if arr.ndim == 4:
+        flat = arr.reshape(arr.shape[0], -1)
+    elif arr.ndim == 5:
+        flat = arr.transpose(1, 0, 2, 3, 4).reshape(arr.shape[1], -1)
+    else:
+        return component_stats(name, arr)
+
+    rows = []
+    for i in range(flat.shape[0]):
+        col = flat[i].astype(np.float64, copy=False)
+        component = VOXEL_NAMES[i] if i < len(VOXEL_NAMES) else f"c{i}"
+        rows.append(
+            {
+                "name": name,
+                "component": component,
+                "count": int(col.size),
+                "finite": int(np.isfinite(col).sum()),
+                "nan": int(np.isnan(col).sum()),
+                "inf": int(np.isinf(col).sum()),
+                "min": safe_min(col),
+                "max": safe_max(col),
+                "mean": safe_mean(col),
+                "std": safe_std(col),
+            }
+        )
+    return rows
+
+
+def voxel_summary(voxels: Optional[np.ndarray]) -> List[Dict[str, Any]]:
+    if voxels is None or voxels.size == 0:
+        return []
+    arr = np.asarray(voxels)
+    rows = voxel_channel_stats("voxels", arr)
+    if arr.ndim == 4 and arr.shape[0] >= 1:
+        occupied = arr[0] > 0
+        rows.append(
+            {
+                "name": "voxels",
+                "component": "occupied_cells",
+                "count": int(arr[0].size),
+                "finite": int(np.isfinite(arr[0]).sum()),
+                "nan": int(np.isnan(arr[0]).sum()),
+                "inf": int(np.isinf(arr[0]).sum()),
+                "min": 0,
+                "max": int(occupied.sum()),
+                "mean": float(occupied.mean()),
+                "std": None,
+            }
+        )
+    return rows
+
+
 def selected_frame_table(lowdim: Dict[str, Any], frame_idx: int) -> pd.DataFrame:
     rows = []
     arrays = lowdim.get("arrays", {})
@@ -747,7 +856,7 @@ def demo_quality_checks(demo_name: str, lowdim: Dict[str, Any], sampled: Dict[st
             f"min={safe_min(norms):.6f}, max={safe_max(norms):.6f}",
         )
 
-    for key in ("point_cloud", "robot0_eye_in_hand_image"):
+    for key in ("point_cloud", "voxels", "robot0_eye_in_hand_image"):
         meta = arrays.get(key)
         sample = sampled.get(key)
         if not isinstance(meta, dict):
@@ -775,6 +884,19 @@ def demo_quality_checks(demo_name: str, lowdim: Dict[str, Any], sampled: Dict[st
             status = "ok" if rgb_min is not None and rgb_max is not None and rgb_min >= -1e-4 and rgb_max <= 1.0001 else "warn"
             add(status, "point cloud rgb range", f"min={rgb_min}, max={rgb_max}")
 
+    voxels = sampled.get("voxels")
+    if isinstance(voxels, np.ndarray) and voxels.size > 0:
+        shape_ok = voxels.ndim == 5 and voxels.shape[1] == 4
+        add("ok" if shape_ok else "warn", "voxels shape", str(voxels.shape))
+        occ = voxels[:, 0] > 0 if voxels.ndim == 5 else voxels > 0
+        add("ok" if occ.any() else "warn", "voxels occupied", f"occupied={int(occ.sum())}, ratio={float(occ.mean()):.6f}")
+        if voxels.ndim == 5 and voxels.shape[1] >= 4:
+            rgb = voxels[:, 1:4]
+            rgb_min = safe_min(rgb)
+            rgb_max = safe_max(rgb)
+            status = "ok" if rgb_min is not None and rgb_max is not None and rgb_min >= 0 and rgb_max <= 255 else "warn"
+            add(status, "voxel rgb range", f"min={rgb_min}, max={rgb_max}")
+
     add("ok", "demo", demo_name)
     return checks
 
@@ -792,12 +914,14 @@ def stats_for_selected_demo(lowdim: Dict[str, Any], sampled: Dict[str, Any]) -> 
         rows.extend(component_stats("robot0_gripper_qpos", arrays["robot0_gripper_qpos"], GRIPPER_NAMES))
     if isinstance(sampled.get("point_cloud"), np.ndarray):
         rows.extend(component_stats("point_cloud_sample", sampled["point_cloud"], POINT_CLOUD_NAMES))
+    if isinstance(sampled.get("voxels"), np.ndarray):
+        rows.extend(voxel_channel_stats("voxel_sample", sampled["voxels"]))
     if isinstance(sampled.get("robot0_eye_in_hand_image"), np.ndarray):
         rows.extend(component_stats("image_sample", sampled["robot0_eye_in_hand_image"], IMAGE_CHANNEL_NAMES))
     return pd.DataFrame(rows)
 
 
-def frame_metrics(point_cloud: Optional[np.ndarray], image: Optional[np.ndarray]) -> Dict[str, Any]:
+def frame_metrics(point_cloud: Optional[np.ndarray], voxels: Optional[np.ndarray], image: Optional[np.ndarray]) -> Dict[str, Any]:
     metrics: Dict[str, Any] = {}
     if point_cloud is not None and point_cloud.size > 0:
         points, colors = split_point_cloud(point_cloud)
@@ -807,6 +931,11 @@ def frame_metrics(point_cloud: Optional[np.ndarray], image: Optional[np.ndarray]
         metrics["y"] = f"{safe_min(points[:, 1]):.3f} .. {safe_max(points[:, 1]):.3f}"
         metrics["z"] = f"{safe_min(points[:, 2]):.3f} .. {safe_max(points[:, 2]):.3f}"
         metrics["rgb"] = "yes" if colors is not None else "no"
+    if voxels is not None and voxels.size > 0:
+        arr = np.asarray(voxels)
+        metrics["voxels"] = " x ".join(str(dim) for dim in arr.shape)
+        if arr.ndim == 4:
+            metrics["occupied"] = f"{int((arr[0] > 0).sum()):,}"
     if image is not None:
         metrics["image"] = " x ".join(str(dim) for dim in image.shape)
         metrics["image_dtype"] = str(image.dtype)
@@ -957,7 +1086,7 @@ def render_frame(
     demo_name: str,
     frame_idx: int,
     lowdim: Dict[str, Any],
-    frame: Dict[str, Optional[np.ndarray]],
+    frame: Dict[str, Any],
     max_points: int,
     random_sample: bool,
     point_size: float,
@@ -969,8 +1098,9 @@ def render_frame(
     image_channels: str,
 ) -> None:
     point_cloud = frame.get("point_cloud")
+    voxels = frame.get("voxels")
     image = image_for_display(frame.get("image"), image_channels)
-    metrics = frame_metrics(point_cloud, image)
+    metrics = frame_metrics(point_cloud, voxels, image)
     if metrics:
         cols = st.columns(min(6, max(1, len(metrics))))
         for col, (key, value) in zip(cols, metrics.items()):
@@ -978,6 +1108,8 @@ def render_frame(
 
     left, right = st.columns([3, 1])
     with left:
+        cloud_tab, voxel_tab = st.tabs(["Point Cloud", "Voxels"])
+    with cloud_tab:
         if point_cloud is None or point_cloud.size == 0:
             st.warning("No point_cloud dataset for this frame.")
         else:
@@ -1001,6 +1133,42 @@ def render_frame(
                 file_name=f"{demo_name}_frame_{frame_idx:05d}.ply",
                 mime="application/octet-stream",
             )
+    with voxel_tab:
+        if voxels is None or voxels.size == 0:
+            st.warning("No voxels dataset for this frame.")
+        else:
+            voxel_cloud = voxel_to_point_cloud(
+                voxels,
+                bounds=frame.get("voxel_bounds"),
+                color_channels=point_color_channels,
+            )
+            if voxel_cloud.size == 0:
+                st.warning("Voxel grid has no occupied cells.")
+            else:
+                fig = pointcloud_figure(
+                    point_cloud=voxel_cloud,
+                    frame_idx=frame_idx,
+                    lowdim=lowdim.get("arrays", {}),
+                    max_points=max_points,
+                    random_sample=random_sample,
+                    point_size=point_size,
+                    opacity=opacity,
+                    color_mode=color_mode,
+                    point_color_channels="rgb",
+                    view_mode=view_mode,
+                    show_trajectory=show_trajectory,
+                )
+                show_plotly(fig)
+                st.download_button(
+                    "Download voxel PLY",
+                    data=pointcloud_to_ply(voxel_cloud),
+                    file_name=f"{demo_name}_frame_{frame_idx:05d}_voxels.ply",
+                    mime="application/octet-stream",
+                )
+            summary = voxel_summary(voxels)
+            if summary:
+                st.subheader("Voxel Stats")
+                show_dataframe(pd.DataFrame(summary))
     with right:
         st.subheader("Frame Values")
         table = selected_frame_table(lowdim, frame_idx)
@@ -1047,6 +1215,22 @@ def render_statistics(
                 height=250,
                 margin={"l": 35, "r": 15, "t": 25, "b": 30},
                 xaxis_title=name,
+                yaxis_title="count",
+            )
+            show_plotly(fig, cols[i])
+
+    voxels = sampled.get("voxels")
+    if isinstance(voxels, np.ndarray) and voxels.size > 0 and voxels.ndim == 5:
+        st.subheader("Sampled Voxel Distributions")
+        channel_values = [voxels[:, i].reshape(-1) for i in range(min(voxels.shape[1], len(VOXEL_NAMES)))]
+        cols = st.columns(len(channel_values))
+        for i, values in enumerate(channel_values):
+            fig = go.Figure()
+            fig.add_trace(go.Histogram(x=values, nbinsx=80, name=VOXEL_NAMES[i]))
+            fig.update_layout(
+                height=250,
+                margin={"l": 35, "r": 15, "t": 25, "b": 30},
+                xaxis_title=VOXEL_NAMES[i],
                 yaxis_title="count",
             )
             show_plotly(fig, cols[i])
@@ -1255,6 +1439,40 @@ table.dataframe th { background: #f1f5f9; color: #334155; position: sticky; top:
             [
                 "<section><h2>Selected Frame Point-Cloud Stats</h2><div class=\"table-wrap\">",
                 dataframe_to_html(pd.DataFrame(pointcloud_summary(point_cloud))),
+                "</div></section>",
+            ]
+        )
+
+    voxels = frame.get("voxels")
+    if isinstance(voxels, np.ndarray) and voxels.size > 0:
+        voxel_cloud = voxel_to_point_cloud(
+            voxels,
+            bounds=frame.get("voxel_bounds"),
+            color_channels=point_color_channels,
+        )
+        if voxel_cloud.size > 0:
+            sections.append(
+                add_figure(
+                    "Selected Frame Voxels",
+                    pointcloud_figure(
+                        point_cloud=voxel_cloud,
+                        frame_idx=frame_idx,
+                        lowdim=lowdim.get("arrays", {}),
+                        max_points=max_points,
+                        random_sample=False,
+                        point_size=2.5,
+                        opacity=0.9,
+                        color_mode="rgb",
+                        point_color_channels="rgb",
+                        view_mode="base-forward",
+                        show_trajectory=True,
+                    ),
+                )
+            )
+        sections.extend(
+            [
+                "<section><h2>Selected Frame Voxel Stats</h2><div class=\"table-wrap\">",
+                dataframe_to_html(pd.DataFrame(voxel_summary(voxels))),
                 "</div></section>",
             ]
         )
