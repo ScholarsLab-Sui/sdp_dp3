@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd..
+cd ..
 
 TASK_NAME=${TASK_NAME:-realbot_two_cup}
 DATASET_PATH=${DATASET_PATH:-/hard_data/user_dataset/huangliqi_dataset/sdp/two_cup/data_voxel.hdf5}
