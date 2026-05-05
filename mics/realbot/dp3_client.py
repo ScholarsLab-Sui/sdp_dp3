@@ -14,11 +14,11 @@ import numpy as np
 warnings.filterwarnings("ignore", message="Pandas requires version .*")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parents[1]
-MICS_DIR = PROJECT_ROOT / "mics"
+PROJECT_ROOT = SCRIPT_DIR.parent
+CALIB_DIR = PROJECT_ROOT / "calib"
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.append(str(PROJECT_ROOT))
-sys.path.append(str(MICS_DIR))
+sys.path.append(str(CALIB_DIR))
 
 try:
     import typing_extensions as _typing_extensions
@@ -28,9 +28,9 @@ try:
 except Exception:
     pass
 
-from websocket import websocket_client_policy  # noqa: E402
+from utils import websocket_client_policy  # noqa: E402
 
-from parquet_to_dp3_hdf5 import (  # noqa: E402
+from utils.parquet_to_dp3_hdf5 import (  # noqa: E402
     DEFAULT_DEPTH_SCALE,
     apply_transform,
     load_intrinsics,
@@ -40,8 +40,8 @@ from parquet_to_dp3_hdf5 import (  # noqa: E402
 )
 
 
-DEFAULT_INTRINSICS = MICS_DIR / "realsense_intrinsic.json"
-DEFAULT_EXTRINSICS = MICS_DIR / "2026_0503_正前方.txt"
+DEFAULT_INTRINSICS = CALIB_DIR / "realsense_intrinsics.json"
+DEFAULT_EXTRINSICS = CALIB_DIR / "2026_0503_正前方.txt"
 
 
 @dataclass
