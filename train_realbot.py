@@ -214,7 +214,12 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
             step_log['train_loss'] = train_loss
             step_log['test_mean_score'] = -train_loss
 
-            if (self.epoch % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt:
+            epoch_to_save = self.epoch + 1
+            if (epoch_to_save % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt:
+                periodic_ckpt_path = pathlib.Path(self.output_dir).joinpath(
+                    'checkpoints', f'epoch={epoch_to_save:04d}.ckpt')
+                self.save_checkpoint(path=periodic_ckpt_path)
+
                 if cfg.checkpoint.save_last_ckpt:
                     self.save_checkpoint()
                 if cfg.checkpoint.save_last_snapshot:
@@ -224,6 +229,7 @@ class TrainRealBotDP3Workspace(TrainDP3Workspace):
                 for key, value in step_log.items():
                     new_key = key.replace('/', '_')
                     metric_dict[new_key] = value
+                metric_dict['epoch'] = epoch_to_save
 
                 topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
                 if topk_ckpt_path is not None:
