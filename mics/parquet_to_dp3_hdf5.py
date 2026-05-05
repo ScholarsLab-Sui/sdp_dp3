@@ -734,7 +734,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         nargs=6,
         metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"),
-        default=(-0.5, -0.5, 0.0, 0.5, 0.5, 0.8),
+        default=(0.1, -0.4, 0.06, 0.9, 0.4, 0.86),
         help="Fixed world-space voxel bounds in meters.",
     )
 
