@@ -1,12 +1,24 @@
-# DP3 真机运行说明
+# DP3 / SDP 真机运行说明
 
-这个目录放 DP3 的真机 WebSocket 运行代码。通信方式总体参考 RDT 的 server/client，观测字段和动作格式按照 DP3 当前训练与 `eval.py` 推理逻辑来组织。
+这个目录放 DP3 和 SDP 的真机 WebSocket 运行代码。通信方式总体参考 RDT 的 server/client，模型加载和动作推理对齐 `eval.py`：加载 checkpoint payload，按 `cfg._target_` 实例化 workspace，`load_payload`，选择 `ema_model` 或 `model`，最后调用 `policy.predict_action`。
 
 ## 文件说明
 
 - `dp3_serve_policy.py`：在 GPU 机器上启动，加载 DP3 checkpoint，并提供策略推理服务。
 - `dp3_client.py`：在机器人机器上启动，读取 FR3 与 RealSense 数据，构造 DP3 观测，向 server 请求动作，并可选择下发给机器人。
+- `sdp_serve_policy.py`：在 GPU 机器上启动，加载 SDP/STEP checkpoint，并提供策略推理服务。
+- `sdp_client.py`：在机器人机器上启动，读取 FR3 与 RealSense 数据，构造 SDP 观测，向 server 请求动作，并可选择下发给机器人。
+- `equidp_serve_policy.py`：在 GPU 机器上启动，加载 EquiDP voxel checkpoint，并提供策略推理服务。
+- `equidp_client.py`：在机器人机器上启动，读取 FR3 与 RealSense 数据，构造 EquiDP voxel 观测，向 server 请求动作，并可选择下发给机器人。
 - `websocket/`：直接复用 reference 里的 WebSocket 传输代码，DP3 相关逻辑不要写进这个目录。
+
+训练脚本和部署入口对应关系：
+
+```text
+scripts/train_realbot_dp3.sh                         dp3_serve_policy.py      dp3_client.py
+scripts/train_realbot_sdp.sh                         sdp_serve_policy.py      sdp_client.py
+scripts/train_realbot_equi_diffusion_unet_voxel_abs.sh equidp_serve_policy.py equidp_client.py
+```
 
 ## 通信格式
 
@@ -99,8 +111,8 @@ scene_camera_id       233522073398
 wrist_camera_id       112322074840
 action_mode           POSITION_ABSOLUTE
 camera_name           left_camera
-intrinsics_json       mics/realsense_intrinsic.json
-extrinsics            mics/2026_0503_正前方.txt
+intrinsics_json       calib/realsense_intrinsics.json
+extrinsics            calib/2026_0503_正前方.txt
 num_points            1024
 color_order           rgb
 color_mode            recorder-crop
@@ -122,7 +134,7 @@ python mics/realbot/dp3_client.py \
 
 ## 标定与数据一致性
 
-client 在线生成点云时复用了 `mics/parquet_to_dp3_hdf5.py` 里的 RGB-D 与点云处理函数。下面这些参数需要和生成 HDF5 训练数据时保持一致：
+client 在线生成点云时复用真机项目里的 `utils/parquet_to_dp3_hdf5.py` RGB-D 与点云处理函数。下面这些参数需要和生成 HDF5 训练数据时保持一致：
 
 ```text
 --intrinsics-json
@@ -175,3 +187,149 @@ client 在线生成点云时复用了 `mics/parquet_to_dp3_hdf5.py` 里的 RGB-D
 返回里有 10D 动作
 
 真机执行使用 `actions`，不要直接使用 `actions_10d`。server 会把 DP3 内部 10D 动作转换为可执行的 7D rotvec 格式。
+
+## SDP Server
+
+SDP server 的 checkpoint 加载方式和 `eval.py` 一致。这里的 SDP 指 `sdp_ddpm_5layer` / `sdp_ddim_5layer` 这类 STEP policy：
+
+```text
+sdp_ddpm_5layer / STEP    point_cloud + proprio
+```
+
+`train_equi_diffusion_unet_voxel_abs.yaml` 走的是 `DiffusionEquiUNetPolicyVoxel`，属于 equi/voxel 配置，不是这个 `sdp_client.py` 的目标。如果要部署这条 voxel 策略，应该另起一个 equi/voxel client/server，或者在命名上明确区分。
+
+启动示例：
+
+```bash
+cd /path/to/SDP_liqi
+
+python mics/realbot/sdp_serve_policy.py \
+  --checkpoint /path/to/latest.ckpt \
+  --device cuda:0 \
+  --host 0.0.0.0 \
+  --port 5001
+```
+
+server 会从 checkpoint 的 `cfg.shape_meta` 读取点云尺寸，并在 websocket metadata 里返回 `observation_mode=point_cloud`。策略内部的 10D action 会按 eval runner 的 `abs_action` 逻辑转成真机执行用的 7D：
+
+```text
+[x, y, z, rotvec_x, rotvec_y, rotvec_z, gripper]
+```
+
+## SDP Client
+
+第一次建议 dry run：
+
+```bash
+cd /path/to/SDP_liqi
+
+python mics/realbot/sdp_client.py \
+  --server-host <SERVER_IP> \
+  --server-port 5001 \
+  --dry-run
+```
+
+更稳的第一次真机执行：
+
+```bash
+python mics/realbot/sdp_client.py \
+  --server-host <SERVER_IP> \
+  --server-port 5001 \
+  --control-hz 2 \
+  --action-horizon 1 \
+  --merge-count 1
+```
+
+SDP client 在线生成点云时复用真机项目里的 `utils/parquet_to_dp3_hdf5.py`，这些参数需要和训练 HDF5 转换时保持一致：
+
+```text
+--intrinsics-json
+--camera-name
+--extrinsics
+--invert-extrinsics
+--depth-scale
+--min-depth
+--max-depth
+--z-min
+--stride
+--color-mode
+--recorder-crop-size
+--color-order
+--num-points
+```
+
+## EquiDP Voxel Server
+
+`train_realbot_equi_diffusion_unet_voxel_abs.sh` 对应 `train_equi_diffusion_unet_voxel_abs.yaml`，policy 是 `DiffusionEquiUNetPolicyVoxel`，观测为：
+
+```text
+voxels                    uint8/float32 [4, 64, 64, 64]
+robot0_eye_in_hand_image  uint8/float32 [3, 84, 84] after server preprocessing
+robot0_eef_pos            float32 [3]
+robot0_eef_quat           float32 [4], xyzw
+robot0_gripper_qpos       float32 [2]
+```
+
+启动示例：
+
+```bash
+cd /path/to/SDP_liqi
+
+python mics/realbot/equidp_serve_policy.py \
+  --checkpoint /path/to/latest.ckpt \
+  --device cuda:0 \
+  --host 0.0.0.0 \
+  --port 5001
+```
+
+server 会验证 checkpoint 的 `cfg.shape_meta` 里存在 `voxels`，并把内部 10D action 转成真机执行用的 7D：
+
+```text
+[x, y, z, rotvec_x, rotvec_y, rotvec_z, gripper]
+```
+
+## EquiDP Voxel Client
+
+第一次建议 dry run：
+
+```bash
+cd /path/to/SDP_liqi
+
+python mics/realbot/equidp_client.py \
+  --server-host <SERVER_IP> \
+  --server-port 5001 \
+  --dry-run
+```
+
+更稳的第一次真机执行：
+
+```bash
+python mics/realbot/equidp_client.py \
+  --server-host <SERVER_IP> \
+  --server-port 5001 \
+  --control-hz 2 \
+  --action-horizon 1 \
+  --merge-count 1
+```
+
+EquiDP client 在线生成 voxel 和 wrist image 时同样复用真机项目里的 `utils/parquet_to_dp3_hdf5.py` RGB-D 处理。下面这些参数要和生成 `data_voxel.hdf5` 时保持一致：
+
+```text
+--intrinsics-json
+--camera-name
+--extrinsics
+--invert-extrinsics
+--depth-scale
+--min-depth
+--max-depth
+--z-min
+--stride
+--color-mode
+--recorder-crop-size
+--color-order
+--image-size
+--voxel-resolution
+--voxel-bounds
+```
+
+默认会等待 wrist camera 图像，因为 `robot0_eye_in_hand_image` 是 EquiDP voxel policy 的实际输入。调试时可以加 `--allow-missing-wrist-image` 用零图占位，但真机执行不建议这样跑。
