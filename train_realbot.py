@@ -34,6 +34,9 @@ from sdp.model.diffusion.ema_model import EMAModel
 from sdp.model.common.lr_scheduler import get_scheduler
 from sdp.workspace.base_workspace import BaseWorkspace
 
+if torch.cuda.is_available():
+    torch.cuda.init()
+
 max_steps = {
     'stack_d1': 400,
     'stack_d3': 400,

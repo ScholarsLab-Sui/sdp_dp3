@@ -18,7 +18,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 DEFAULT_DEPTH_SCALE = 0.001
 DEFAULT_INTRINSICS = SCRIPT_DIR / "realsense_intrinsic.json"
-DEFAULT_EXTRINSICS = SCRIPT_DIR / "2026_0503_正前方.txt"
+DEFAULT_EXTRINSICS = SCRIPT_DIR / "2026_0503_forward.txt"
 
 
 def ensure_dir(path: Path) -> None:

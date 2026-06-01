@@ -1,3 +1,214 @@
+# RealBot DP3 Training Quickstart
+
+这个仓库基于 Spherical Diffusion Policy / DP3，已经加入真机数据转换、真机 DP3 训练和在线部署相关脚本。常用入口如下：
+
+- 真机训练入口：`train_realbot.py`
+- 推荐训练脚本：`scripts/train_hug_cup_realbot_dp3_local.sh`
+- parquet 转 HDF5：`mics/parquet_to_dp3_hdf5.py`
+- 详细训练记录：`TRAINING_REALBOT_DP3.md`
+- 推理部署脚本：`mics/realbot/`
+
+`data/`、`logs/`、`image/` 默认不会提交到 git。数据集、checkpoint 和训练日志请放本地或服务器磁盘里，README 里的路径按自己的机器替换即可。
+
+## 1. Clone
+
+```bash
+git clone https://github.com/ScholarsLab-Sui/sdp_dp3.git
+cd sdp_dp3
+```
+
+如果你是在当前工作区运行，项目目录是：
+
+```bash
+cd /home/sxy/code/260517_dp3/sdp_hlq
+```
+
+## 2. Install Environment
+
+推荐使用 conda / mamba，新机器先装系统依赖：
+
+```bash
+sudo apt update
+sudo apt install -y libosmesa6-dev libgl1-mesa-glx libglfw3 patchelf gfortran
+```
+
+创建原始 SDP 环境：
+
+```bash
+mamba env create -f conda_environment.yaml
+conda activate sdp
+pip install -e .
+```
+
+没有 mamba 时也可以用 conda：
+
+```bash
+conda env create -f conda_environment.yaml
+conda activate sdp
+pip install -e .
+```
+
+真机 DP3 训练不需要启动 mujoco / robosuite rollout，最关键的是能正常导入 `torch`、`h5py`、`hydra`、`diffusers`、`zarr`、`opencv`。当前本机实际跑通的环境是：
+
+```text
+conda env: maniskill260128
+python: 3.9.25
+torch: 2.8.0+cu128
+GPU: RTX 4080 16GB
+```
+
+检查 CUDA：
+
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+如果要把 parquet 原始数据转换成 HDF5，还需要：
+
+```bash
+pip install pandas pyarrow
+```
+
+## 3. Prepare Data
+
+训练脚本读取 robomimic-style HDF5。一个 HDF5 里可以放几十条真机数据，例如 32 条、50 条或更多 demo：
+
+```text
+data/datasets/hdf5/my_task_pc_abs.hdf5
+  data/
+    demo_0/
+      actions
+      obs/
+        point_cloud
+        robot0_eye_in_hand_image
+        robot0_eef_pos
+        robot0_eef_quat
+        robot0_gripper_qpos
+    demo_1/
+    ...
+```
+
+DP3 默认点云格式：
+
+```text
+point_cloud: [1024, 6]  # xyzrgb
+action: [x, y, z, rotvec_x, rotvec_y, rotvec_z, gripper]
+```
+
+如果你已经有 HDF5，直接放到：
+
+```bash
+mkdir -p data/datasets/hdf5
+cp /path/to/my_task_pc_abs.hdf5 data/datasets/hdf5/
+```
+
+如果你有一整个文件夹的 parquet episode，可以转换：
+
+```bash
+python mics/parquet_to_dp3_hdf5.py \
+  --input /path/to/parquet_episode_dir \
+  --output data/datasets/hdf5/my_task_pc_abs.hdf5 \
+  --recursive \
+  --skip-errors \
+  --pointcloud-camera left_camera \
+  --eye-camera wrist_camera \
+  --intrinsics-json mics/realsense_intrinsic.json \
+  --extrinsics mics/2026_0503_forward.txt \
+  --num-points 1024 \
+  --z-min 0.06 \
+  --min-depth 0.05 \
+  --max-depth 2.0 \
+  --stride 2 \
+  --color-mode recorder-crop \
+  --recorder-crop-size 480 \
+  --eye-image-color-order rgb \
+  --gripper-qpos-mode half_width
+```
+
+注意：训练、转换和部署时的相机内参、外参、点云数量、深度范围、颜色顺序要保持一致。
+
+## 4. Train RealBot DP3
+
+推荐用本地训练脚本，所有常用参数都可以用环境变量覆盖：
+
+```bash
+TASK_NAME=my_task \
+DATASET_PATH=$PWD/data/datasets/hdf5/my_task_pc_abs.hdf5 \
+N_DEMO=50 \
+GPU=0 \
+BATCH_SIZE=8 \
+NUM_WORKERS=4 \
+NUM_EPOCHS=1000 \
+CHECKPOINT_EVERY=50 \
+RUN_NAME=my_task_dp3_50demo \
+bash scripts/train_hug_cup_realbot_dp3_local.sh
+```
+
+其中 `N_DEMO` 对应要使用多少条 demo。如果文件夹/数据集里有几十条数据，例如 50 条，就设：
+
+```bash
+N_DEMO=50
+```
+
+如果只是确认环境和数据能跑通，可以先 smoke test：
+
+```bash
+TASK_NAME=my_task \
+DATASET_PATH=$PWD/data/datasets/hdf5/my_task_pc_abs.hdf5 \
+N_DEMO=10 \
+MAX_TRAIN_STEPS=5 \
+NUM_EPOCHS=2 \
+RUN_NAME=smoke_test \
+bash scripts/train_hug_cup_realbot_dp3_local.sh
+```
+
+训练输出：
+
+```text
+logs/<RUN_NAME>_train.txt
+data/outputs/dp3/<TASK_NAME>/<RUN_NAME>/checkpoints/latest.ckpt
+```
+
+看日志：
+
+```bash
+tail -f logs/<RUN_NAME>_train.txt
+```
+
+## 5. Direct Training Command
+
+如果不想用脚本，也可以直接调用：
+
+```bash
+python train_realbot.py --config-name=dp3 \
+  task_name=my_task \
+  dataset_path=$PWD/data/datasets/hdf5/my_task_pc_abs.hdf5 \
+  n_demo=50 \
+  training.device=cuda:0 \
+  training.num_epochs=1000 \
+  training.checkpoint_every=50 \
+  task.dataset.val_ratio=0.0 \
+  dataloader.batch_size=8 \
+  dataloader.num_workers=4 \
+  checkpoint.save_ckpt=True \
+  checkpoint.topk.k=0 \
+  logging.mode=disabled \
+  hydra.run.dir=data/outputs/dp3/my_task/my_task_dp3_50demo
+```
+
+训练启动后看到下面这些信息，通常说明数据格式和模型输入对上了：
+
+```text
+[DP3Encoder] point cloud shape: [1024, 6]
+[DP3Encoder] state shape: 9
+[DiffusionUnetHybridPointcloudPolicy] use_pc_color: True
+[RealBot] rollout/validation/sample eval are disabled.
+```
+
+更多本机实测参数、转换细节和常见错误见 `TRAINING_REALBOT_DP3.md`。
+
+---
+
 # Spherical Diffusion Policy
 By [Xupeng Zhu](https://zxp-s-works.github.io/), [Fan Wang](https://faninedinburgh.wixsite.com/mysite-1/publications), [Robin Walters](https://www.robinwalters.com/), and [Jane Shi]()
 
